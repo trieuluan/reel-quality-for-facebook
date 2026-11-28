@@ -3,6 +3,8 @@
 // Association chain: FB player downloads a segment (URL path == a BaseURL in some manifest)
 // -> appends a buffer of the same byteLength to a SourceBuffer -> that SourceBuffer's MediaSource
 // -> the blob: URL created for it -> video.src. Fallback: /reel/<id> in the address bar.
+// The player can start before its manifest has been seen (the first reel of a page load), so segments of unknown
+// files and the sizes each MediaSource was fed are kept for a while, and matched once the manifest turns up.
 (() => {
   const FBQ = (window.__FBQ ||= {});
   const MANIFEST_KEYS = ['dash_manifest', 'manifest_xml'];
@@ -15,6 +17,11 @@
   const blobToMs = new Map(); // blob: URL -> WeakRef<MediaSource>
   const sbToMs = new WeakMap();
   const msToEntry = new WeakMap();
+  const unknownSegments = new Map(); // pathname of a video file with no manifest yet -> Set of segment byteLengths
+  const msSizes = new WeakMap(); // MediaSource with no entry yet -> Set of appended byteLengths
+  const orphans = new Set(); // WeakRef<MediaSource> of those
+  const KEEP_UNKNOWN = 200; // files remembered before their manifest shows up
+  const KEEP_SIZES = 64; // appended sizes remembered per MediaSource
 
   FBQ.fetch = window.fetch.bind(window);
   FBQ.manifests = byId; // handy for debugging in the console
@@ -35,6 +42,7 @@
       entry = { id, reps };
       byXml.set(xml, entry);
       for (const r of reps) byPath.set(pathOf(r.url), entry);
+      adoptOrphans(entry);
     }
     if (id) {
       entry.id ||= id;
@@ -103,9 +111,40 @@
     if (!parsed) scanRegex(body);
   }
 
+  // A manifest seen after its player started: hand it the MediaSource that was fed segments of its files.
+  function adoptOrphans(entry) {
+    const sizes = new Set();
+    for (const r of entry.reps) for (const n of unknownSegments.get(pathOf(r.url)) || []) sizes.add(n);
+    if (!sizes.size) return;
+    for (const ref of orphans) {
+      const ms = ref.deref();
+      if (!ms || msToEntry.has(ms)) {
+        orphans.delete(ref);
+        continue;
+      }
+      if ([...(msSizes.get(ms) || [])].some((n) => sizes.has(n))) {
+        msToEntry.set(ms, entry);
+        orphans.delete(ref);
+      }
+    }
+  }
+
+  const looksLikeVideoFile = (url) => /\.mp4$/.test(pathOf(url) || '');
+  function noteUnknownSegment(url, byteLength) {
+    const path = pathOf(url);
+    if (!path || !byteLength) return;
+    let sizes = unknownSegments.get(path);
+    if (!sizes) {
+      unknownSegments.set(path, (sizes = new Set()));
+      if (unknownSegments.size > KEEP_UNKNOWN) unknownSegments.delete(unknownSegments.keys().next().value);
+    }
+    sizes.add(byteLength);
+  }
+
   function noteSegment(url, byteLength) {
     const entry = byPath.get(pathOf(url));
-    if (!entry || !byteLength) return;
+    if (!entry) return looksLikeVideoFile(url) && noteUnknownSegment(url, byteLength);
+    if (!byteLength) return;
     recentSizes.delete(byteLength);
     recentSizes.set(byteLength, entry);
     if (recentSizes.size > 400) recentSizes.delete(recentSizes.keys().next().value);
@@ -120,6 +159,15 @@
     return xhrOpen.call(this, method, url, ...rest);
   };
   XMLHttpRequest.prototype.send = function (...args) {
+    // As for fetch below: note a video segment's size as soon as the headers arrive, before the player's own
+    // load handler (attached before ours) appends it.
+    if (byPath.has(pathOf(this.__fbqUrl)) || looksLikeVideoFile(this.__fbqUrl)) {
+      this.addEventListener('readystatechange', () => {
+        if (this.readyState !== 2) return;
+        const size = +this.getResponseHeader('content-length');
+        if (size) noteSegment(this.__fbqUrl, size);
+      });
+    }
     this.addEventListener('load', () => {
       try {
         const type = this.responseType;
@@ -136,8 +184,12 @@
     const url = typeof input === 'string' ? input : input?.url || String(input);
     promise
       .then((res) => {
-        if (byPath.has(pathOf(url))) {
-          res.clone().arrayBuffer().then((b) => noteSegment(url, b.byteLength), () => {});
+        if (byPath.has(pathOf(url)) || looksLikeVideoFile(url)) {
+          // Note the size right away: reading the body takes a while, and by then the player may already have
+          // appended it, which would leave the video unmatched.
+          const size = +res.headers.get('content-length');
+          if (size) return noteSegment(url, size);
+          if (byPath.has(pathOf(url))) res.clone().arrayBuffer().then((b) => noteSegment(url, b.byteLength), () => {});
           return;
         }
         const type = res.headers.get('content-type') || '';
@@ -149,13 +201,17 @@
     return promise;
   };
 
-  // Manifests for the first reel are server-rendered into <script type="application/json">.
-  const scannedScripts = new WeakSet();
+  // Manifests for the first reel are server-rendered into <script type="application/json">. Facebook streams the
+  // page, and its player can start long before the document finishes loading, so scan the tags as they arrive
+  // (again if one was still growing), not only at DOMContentLoaded.
+  const scannedLength = new WeakMap(); // <script> -> length of the text already scanned
   function scanScripts() {
     for (const s of document.querySelectorAll('script[type="application/json"]')) {
-      if (scannedScripts.has(s)) continue;
-      scannedScripts.add(s);
-      scanText(s.textContent);
+      if (scannedLength.has(s) && document.readyState !== 'loading') continue; // complete once the page has loaded
+      const text = s.textContent;
+      if (scannedLength.get(s) === text.length) continue;
+      scannedLength.set(s, text.length);
+      scanText(text);
     }
   }
   document.addEventListener('DOMContentLoaded', scanScripts);
@@ -165,8 +221,8 @@
     scanQueued = true;
     setTimeout(() => {
       scanQueued = false;
-      if (document.readyState !== 'loading') scanScripts();
-    }, 300);
+      scanScripts();
+    }, 50);
   }).observe(document.documentElement, { childList: true, subtree: true });
 
   // --- MediaSource hooks -----------------------------------------------------
@@ -192,9 +248,18 @@
 
   const appendBuffer = SourceBuffer.prototype.appendBuffer;
   SourceBuffer.prototype.appendBuffer = function (data) {
+    const ms = sbToMs.get(this);
     const entry = recentSizes.get(data?.byteLength);
-    const ms = entry && sbToMs.get(this);
-    if (ms) msToEntry.set(ms, entry);
+    if (ms && entry) msToEntry.set(ms, entry);
+    else if (ms && data?.byteLength && !msToEntry.has(ms)) {
+      // No manifest known for it yet: remember what it was fed, for adoptOrphans().
+      let sizes = msSizes.get(ms);
+      if (!sizes) {
+        msSizes.set(ms, (sizes = new Set()));
+        orphans.add(new WeakRef(ms));
+      }
+      if (sizes.size < KEEP_SIZES) sizes.add(data.byteLength);
+    }
     return appendBuffer.call(this, data);
   };
 

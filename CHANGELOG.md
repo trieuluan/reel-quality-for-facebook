@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.5.2 (2026-11-28)
+
+- **The ⚙ button shows up on the first reel.** Right after opening Facebook Reels, the first reel often had no quality button until the video was reloaded. The extension noted each video segment's size only after reading it, by which time Facebook's player had usually appended it already, and it read the first reel's data only once the page had finished loading. Sizes are now taken from the response headers straight away, page data is read as it arrives, and a player that started before its manifest was seen is matched as soon as the manifest turns up.
+
 ## 1.5.1 (2026-11-02)
 
 - **Every reel goes into the history.** Only the first reel was recorded: after ↑/↓, the next reels were taken for the previous one, because the id found next to a video's data in Facebook's responses (which carry several reels at once) could belong to another reel. The reel is now the one in the address bar (/reel/<id>), and a reel shown in a new player before the address catches up is no longer counted twice.
